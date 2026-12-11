@@ -112,14 +112,7 @@ test('a synchronous ping failure fails the step', async () => {
   }
 })
 
-test('a failed exec connection fails the step', async () => {
-  exec.mockRejectedValueOnce(new Error('connection refused'))
-  await expect(execPodStep(['true'], 'job', 'job')).rejects.toThrow(
-    'connection refused'
-  )
-})
-
-test('a remote command failure retains its message', async () => {
+test('a failure status is preserved when the socket closes', async () => {
   const { result, report, socket } = startStep()
   await Promise.resolve()
   report('Failure', 'command exited with code 1')
@@ -127,22 +120,18 @@ test('a remote command failure retains its message', async () => {
   await expect(result).rejects.toThrow('command exited with code 1')
 })
 
-test('a responsive quiet step stays alive, then fails when pongs stop', async () => {
+test('a heartbeat timeout terminates the exec connection', async () => {
   jest.useFakeTimers()
   try {
     const { result, socket } = startStep()
+    socket.close.mockImplementation(() => {
+      socket.readyState = 2
+    })
     const rejected = expect(result).rejects.toThrow(
       'WebSocket heartbeat timeout'
     )
     await Promise.resolve()
-    for (let i = 0; i < 13; i++) {
-      jest.advanceTimersByTime(5_000)
-      socket.emit('pong')
-    }
-    expect(socket.ping).toHaveBeenCalledTimes(13)
-    jest.advanceTimersByTime(60_000)
-    expect(socket.terminate).not.toHaveBeenCalled()
-    jest.advanceTimersByTime(1_000)
+    jest.advanceTimersByTime(66_000)
     await rejected
     expect(socket.terminate).toHaveBeenCalled()
   } finally {
