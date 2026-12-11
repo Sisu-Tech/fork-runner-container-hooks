@@ -4,15 +4,17 @@ import { RunContainerStepArgs } from 'hooklib'
 import {
   createJob,
   createSecretForEnvs,
+  deleteJob,
   getContainerJobPodName,
   getPodLogs,
-  getPodStatus,
-  waitForJobToComplete,
+  getPrepareJobTimeoutSeconds,
+  waitForContainerToTerminate,
   waitForPodPhases
 } from '../k8s'
 import {
   containerVolumes,
   fixArgs,
+  formatError,
   mergeContainerWithOptions,
   PodPhase,
   readExtensionFromFile
@@ -26,22 +28,24 @@ export async function runContainerStep(
     throw new Error('Building container actions is not currently supported')
   }
 
+  if (!stepContainer.entryPoint) {
+    throw new Error('Container actions must specify an entrypoint')
+  }
+
   let secretName: string | undefined = undefined
-  if (stepContainer.environmentVariables) {
-    try {
-      const envs = JSON.parse(
-        JSON.stringify(stepContainer.environmentVariables)
-      )
-      envs['GITHUB_ACTIONS'] = 'true'
-      if (!('CI' in envs)) {
-        envs.CI = 'true'
-      }
-      secretName = await createSecretForEnvs(envs)
-    } catch (err) {
-      core.debug(`createSecretForEnvs failed: ${JSON.stringify(err)}`)
-      const message = (err as any)?.response?.body?.message || err
-      throw new Error(`failed to create script environment: ${message}`)
+  try {
+    const envs = JSON.parse(
+      JSON.stringify(stepContainer.environmentVariables ?? {})
+    )
+    envs['GITHUB_ACTIONS'] = 'true'
+    if (!('CI' in envs)) {
+      envs.CI = 'true'
     }
+    secretName = await createSecretForEnvs(envs)
+  } catch (err) {
+    const message = formatError(err)
+    core.debug(`createSecretForEnvs failed: ${message}`)
+    throw new Error(`failed to create script environment: ${message}`)
   }
 
   const extension = readExtensionFromFile()
@@ -53,9 +57,9 @@ export async function runContainerStep(
   try {
     job = await createJob(container, extension)
   } catch (err) {
-    core.debug(`createJob failed: ${JSON.stringify(err)}`)
-    const message = (err as any)?.response?.body?.message || err
-    throw new Error(`failed to run script step: ${message}`)
+    const message = formatError(err)
+    core.debug(`createJob failed: ${message}`)
+    throw new Error(`failed to run container step: ${message}`)
   }
 
   if (!job.metadata?.name) {
@@ -67,49 +71,64 @@ export async function runContainerStep(
   }
   core.debug(`Job created, waiting for pod to start: ${job.metadata?.name}`)
 
-  let podName: string
+  let podName: string | undefined
+  let exitCode: number | undefined
+  let stepError: unknown
   try {
-    podName = await getContainerJobPodName(job.metadata.name)
-  } catch (err) {
-    core.debug(`getContainerJobPodName failed: ${JSON.stringify(err)}`)
-    const message = (err as any)?.response?.body?.message || err
-    throw new Error(`failed to get container job pod name: ${message}`)
-  }
+    try {
+      podName = await getContainerJobPodName(job.metadata.name)
+    } catch (err) {
+      const message = formatError(err)
+      core.debug(`getContainerJobPodName failed: ${message}`)
+      throw new Error(`failed to get container job pod name: ${message}`)
+    }
 
-  await waitForPodPhases(
-    podName,
-    new Set([
-      PodPhase.COMPLETED,
-      PodPhase.RUNNING,
-      PodPhase.SUCCEEDED,
-      PodPhase.FAILED
-    ]),
-    new Set([PodPhase.PENDING, PodPhase.UNKNOWN])
-  )
-  core.debug('Container step is running or complete, pulling logs')
-
-  await getPodLogs(podName, JOB_CONTAINER_NAME)
-
-  core.debug('Waiting for container job to complete')
-  await waitForJobToComplete(job.metadata.name)
-
-  // pod has failed so pull the status code from the container
-  const status = await getPodStatus(podName)
-  if (status?.phase === 'Succeeded') {
-    return 0
-  }
-  if (!status?.containerStatuses?.length) {
-    core.error(
-      `Can't determine container status from response:  ${JSON.stringify(
-        status
-      )}`
+    await waitForPodPhases(
+      podName,
+      new Set([
+        PodPhase.COMPLETED,
+        PodPhase.RUNNING,
+        PodPhase.SUCCEEDED,
+        PodPhase.FAILED
+      ]),
+      new Set([PodPhase.PENDING, PodPhase.UNKNOWN]),
+      getPrepareJobTimeoutSeconds()
     )
-    return 1
+    core.debug('Container step is running or complete, pulling logs')
+
+    await getPodLogs(podName, JOB_CONTAINER_NAME)
+
+    core.debug('Waiting for the job container to terminate')
+    const terminated = await waitForContainerToTerminate(
+      podName,
+      JOB_CONTAINER_NAME
+    )
+
+    // Read the exit code from the job container by name. Indexing into
+    // containerStatuses picked up a sidecar's exit code whenever a pod
+    // template extension contributed extra containers.
+    exitCode = typeof terminated.exitCode === 'number' ? terminated.exitCode : 1
+  } catch (err) {
+    stepError = err
   }
-  const exitCode =
-    status.containerStatuses[status.containerStatuses.length - 1].state
-      ?.terminated?.exitCode
-  return Number(exitCode) || 1
+
+  try {
+    // deleteJob waits for the controller to disappear before deleting its pods.
+    await deleteJob(job.metadata.name)
+  } catch (err) {
+    let message = `Failed to delete step job ${job.metadata.name}: ${formatError(err)}`
+    if (exitCode === undefined) {
+      message = `${formatError(stepError)}; ${message}`
+    } else if (exitCode !== 0) {
+      message = `Container step exited with code ${exitCode}; ${message}`
+    }
+    throw new Error(message)
+  }
+
+  if (exitCode === undefined) {
+    throw stepError
+  }
+  return exitCode
 }
 
 function createContainerSpec(

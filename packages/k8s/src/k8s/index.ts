@@ -1,7 +1,8 @@
 import * as core from '@actions/core'
 import * as k8s from '@kubernetes/client-node'
-import { ContainerInfo, Registry } from 'hooklib'
 import * as stream from 'stream'
+import { finished } from 'stream/promises'
+import type { ContainerInfo, Registry } from 'hooklib'
 import {
   getJobPodName,
   getRunnerPodName,
@@ -12,11 +13,15 @@ import {
 } from '../hooks/constants'
 import {
   PodPhase,
+  formatError,
   mergePodSpecWithOptions,
   mergeObjectMeta,
-  useKubeScheduler,
+  useRwoRequiredAffinity,
+  ensureRequiredNodeAffinity,
+  nodeNameRequirement,
   fixArgs
 } from './utils'
+import { parsePositiveMsEnv, WebSocketHeartbeat } from './heartbeat'
 
 const kc = new k8s.KubeConfig()
 
@@ -29,6 +34,8 @@ const k8sAuthorizationV1Api = kc.makeApiClient(k8s.AuthorizationV1Api)
 const DEFAULT_WAIT_FOR_POD_TIME_SECONDS = 10 * 60 // 10 min
 
 export const POD_VOLUME_NAME = 'work'
+
+class ExecFailureStatusError extends Error {}
 
 export const requiredPermissions = [
   {
@@ -96,15 +103,12 @@ export async function createPod(
   appPod.spec.restartPolicy = 'Never'
 
   const nodeName = await getCurrentNodeName()
-  if (useKubeScheduler()) {
-    appPod.spec.affinity = await getPodAffinity(nodeName)
-  } else {
-    appPod.spec.nodeName = nodeName
-  }
+  const requireRwoAffinity = useRwoRequiredAffinity()
+  appPod.spec.affinity = await getPodAffinity(nodeName, requireRwoAffinity)
   const claimName = getVolumeClaimName()
   appPod.spec.volumes = [
     {
-      name: 'work',
+      name: POD_VOLUME_NAME,
       persistentVolumeClaim: { claimName }
     }
   ]
@@ -127,8 +131,14 @@ export async function createPod(
     mergePodSpecWithOptions(appPod.spec, extension.spec)
   }
 
-  const { body } = await k8sApi.createNamespacedPod(namespace(), appPod)
-  return body
+  if (requireRwoAffinity) {
+    ensureRequiredNodeAffinity(appPod.spec, nodeName)
+  }
+
+  return await k8sApi.createNamespacedPod({
+    namespace: namespace(),
+    body: appPod
+  })
 }
 
 export async function createJob(
@@ -152,29 +162,32 @@ export async function createJob(
 
   job.spec.template.spec = new k8s.V1PodSpec()
   job.spec.template.metadata = new k8s.V1ObjectMeta()
-  job.spec.template.metadata.labels = {}
+  // Label the pod template too, otherwise the step pod the Job creates
+  // carries no runner label and prunePods() cannot see it.
+  job.spec.template.metadata.labels = {
+    [runnerInstanceLabel.key]: runnerInstanceLabel.value
+  }
   job.spec.template.metadata.annotations = {}
   job.spec.template.spec.containers = [container]
   job.spec.template.spec.restartPolicy = 'Never'
 
   const nodeName = await getCurrentNodeName()
-  if (useKubeScheduler()) {
-    job.spec.template.spec.affinity = await getPodAffinity(nodeName)
-  } else {
-    job.spec.template.spec.nodeName = nodeName
-  }
+  const requireRwoAffinity = useRwoRequiredAffinity()
+  job.spec.template.spec.affinity = await getPodAffinity(
+    nodeName,
+    requireRwoAffinity
+  )
 
   const claimName = getVolumeClaimName()
   job.spec.template.spec.volumes = [
     {
-      name: 'work',
+      name: POD_VOLUME_NAME,
       persistentVolumeClaim: { claimName }
     }
   ]
 
   if (extension) {
     if (extension.metadata) {
-      // apply metadata both to the job and the pod created by the job
       mergeObjectMeta(job, extension.metadata)
       mergeObjectMeta(job.spec.template, extension.metadata)
     }
@@ -183,46 +196,82 @@ export async function createJob(
     }
   }
 
-  const { body } = await k8sBatchV1Api.createNamespacedJob(namespace(), job)
-  return body
+  if (requireRwoAffinity) {
+    ensureRequiredNodeAffinity(job.spec.template.spec, nodeName)
+  }
+
+  return await k8sBatchV1Api.createNamespacedJob({
+    namespace: namespace(),
+    body: job
+  })
 }
 
 export async function getContainerJobPodName(jobName: string): Promise<string> {
   const selector = `job-name=${jobName}`
-  const backOffManager = new BackOffManager(60)
+  const backOffManager = new BackOffManager(getPrepareJobTimeoutSeconds())
   while (true) {
-    const podList = await k8sApi.listNamespacedPod(
-      namespace(),
-      undefined,
-      undefined,
-      undefined,
-      undefined,
-      selector,
-      1
-    )
+    const podList = await k8sApi.listNamespacedPod({
+      namespace: namespace(),
+      labelSelector: selector,
+      limit: 1
+    })
 
-    if (!podList.body.items?.length) {
+    if (!podList.items?.length) {
       await backOffManager.backOff()
       continue
     }
 
-    if (!podList.body.items[0].metadata?.name) {
+    if (!podList.items[0].metadata?.name) {
       throw new Error(
         `Failed to determine the name of the pod for job ${jobName}`
       )
     }
-    return podList.body.items[0].metadata.name
+    return podList.items[0].metadata.name
   }
 }
 
 export async function deletePod(podName: string): Promise<void> {
-  await k8sApi.deleteNamespacedPod(
-    podName,
-    namespace(),
-    undefined,
-    undefined,
-    0
+  const request = { name: podName, namespace: namespace() }
+  try {
+    await k8sApi.deleteNamespacedPod({
+      ...request,
+      // Zero force-deletes the API object without waiting for the kubelet.
+      gracePeriodSeconds: 1
+    })
+  } catch (err) {
+    if (!(err instanceof k8s.ApiException && err.code === 404)) {
+      throw err
+    }
+  }
+  await waitForDeletion(`pod ${podName}`, async () =>
+    k8sApi.readNamespacedPod(request)
   )
+}
+
+async function waitForDeletion(
+  resource: string,
+  readResource: () => Promise<unknown>
+): Promise<void> {
+  const backOffManager = new BackOffManager(getPrepareJobTimeoutSeconds())
+  while (true) {
+    try {
+      await readResource()
+    } catch (err) {
+      if (err instanceof k8s.ApiException && err.code === 404) {
+        return
+      }
+      throw new Error(
+        `Failed to wait for deletion of ${resource}: ${formatError(err)}`
+      )
+    }
+    try {
+      await backOffManager.backOff()
+    } catch (err) {
+      throw new Error(
+        `Failed to wait for deletion of ${resource}: ${formatError(err)}`
+      )
+    }
+  }
 }
 
 export async function execPodStep(
@@ -230,24 +279,45 @@ export async function execPodStep(
   podName: string,
   containerName: string,
   stdin?: stream.Readable
-): Promise<void> {
+): Promise<number> {
   const exec = new k8s.Exec(kc)
-  command = fixArgs(command)
-  await new Promise<void>((resolve, reject) => {
-    let finished = false
-    let heartbeat: ReturnType<typeof setInterval> | undefined
-    const finish = (error?: Error) => {
-      if (finished) return
-      finished = true
-      clearInterval(heartbeat)
-      if (error) reject(error)
-      else resolve()
-    }
+  core.debug(
+    `[execPodStep] Starting: cmd="${command[0]}" (${command.length} args), pod=${podName}, container=${containerName}`
+  )
 
-    const connectionLost = (reason: string) =>
-      new Error(
-        `Kubernetes exec connection lost before command completion: ${reason}`
+  command = fixArgs(command)
+
+  const DEFAULT_PING_PERIOD_MS = 5000
+  const pingPeriodMs = parsePositiveMsEnv(
+    process.env.ACTIONS_RUNNER_HEARTBEAT_PERIOD_MS,
+    DEFAULT_PING_PERIOD_MS
+  )
+  const pongDeadlineMs = parsePositiveMsEnv(
+    process.env.ACTIONS_RUNNER_HEARTBEAT_DEADLINE_MS,
+    pingPeriodMs * 12 + 1000
+  )
+  core.debug(
+    `[execPodStep] Heartbeat config: pingPeriodMs=${pingPeriodMs}, pongDeadlineMs=${pongDeadlineMs}`
+  )
+
+  const heartbeat = new WebSocketHeartbeat(pingPeriodMs, pongDeadlineMs)
+
+  return new Promise<number>((resolve, reject) => {
+    core.debug('[execPodStep] About to call exec.exec')
+    let ws: Awaited<ReturnType<k8s.Exec['exec']>> | null = null
+    let settled = false
+    let statusReceived = false
+    const failConnection = (reason: string): void => {
+      if (settled) return
+      settled = true
+      heartbeat.stop()
+      reject(
+        new Error(
+          `Kubernetes exec connection lost before command completion: ${reason}`
+        )
       )
+      ws?.terminate()
+    }
 
     exec
       .exec(
@@ -259,53 +329,73 @@ export async function execPodStep(
         process.stderr,
         stdin ?? null,
         false /* tty */,
-        resp => {
-          // Kubernetes can report a successful exit without a numeric code.
+        async resp => {
+          if (settled) return
+          settled = true
+          statusReceived = true
+          core.debug(
+            `[execPodStep] execPodStep response: ${JSON.stringify(resp)}`
+          )
+
+          heartbeat.stop()
+
+          // Close WebSocket and wait for it before resolving/rejecting
+          const closeWebSocket = async (): Promise<void> => {
+            const socket = ws
+            if (
+              socket &&
+              (socket.readyState === 1 || socket.readyState === 0)
+            ) {
+              return new Promise<void>(closeResolve => {
+                const closeTimeout = setTimeout(() => {
+                  core.warning(
+                    '[execPodStep] WebSocket close timeout, forcing cleanup'
+                  )
+                  closeResolve()
+                }, 5000)
+
+                socket.once('close', () => {
+                  clearTimeout(closeTimeout)
+                  core.debug('[execPodStep] WebSocket closed cleanly')
+                  closeResolve()
+                })
+                socket.close()
+              })
+            }
+          }
+
           if (resp.status === 'Success') {
-            finish()
+            core.debug(`[execPodStep] Success, code: ${resp.code}`)
+            await closeWebSocket()
+            resolve(resp.code || 0)
           } else {
             core.debug(
-              JSON.stringify({
-                message: resp?.message,
-                details: resp?.details
-              })
+              `[execPodStep] Failure: ${JSON.stringify({ message: resp?.message, details: resp?.details })}`
             )
-            finish(new Error(resp.message || 'Kubernetes exec failed'))
+            await closeWebSocket()
+            reject(
+              new ExecFailureStatusError(resp?.message || 'execPodStep failed')
+            )
           }
         }
       )
-      .then(socket => {
-        const failConnection = (reason: string) => {
-          if (finished) return
-          finish(connectionLost(reason))
-          socket.terminate()
-        }
-        socket.on('error', error => failConnection(error.message))
-        socket.once('close', code => {
-          finish(connectionLost(`WebSocket closed (${code})`))
-        })
-
-        if (finished) return
-        if (socket.readyState !== socket.OPEN) {
-          finish(connectionLost('WebSocket is no longer open'))
+      .then(websocket => {
+        core.debug('[execPodStep] exec.exec resolved, ws object received')
+        ws = websocket
+        ws.on('error', error => failConnection(error.message))
+        ws.once('close', code => failConnection(`WebSocket closed (${code})`))
+        if (settled) {
+          if (statusReceived && ws.readyState === ws.OPEN) ws.close()
+          else if (!statusReceived) ws.terminate()
           return
         }
-
-        let lastPong = Date.now()
-        socket.on('pong', () => {
-          lastPong = Date.now()
-        })
-        heartbeat = setInterval(() => {
-          if (Date.now() - lastPong >= 60_000) {
-            failConnection('WebSocket heartbeat timed out')
-          } else {
-            socket.ping(undefined, undefined, (error?: Error) => {
-              if (error) failConnection(`WebSocket ping failed: ${error.message}`)
-            })
-          }
-        }, 5_000)
+        if (ws.readyState !== ws.OPEN) {
+          failConnection('WebSocket is no longer open')
+          return
+        }
+        heartbeat.start(ws, error => failConnection(error.message))
       })
-      .catch(error => finish(connectionLost(String(error))))
+      .catch(error => failConnection(String(error)))
   })
 }
 
@@ -317,8 +407,50 @@ export async function waitForJobToComplete(jobName: string): Promise<void> {
         return
       }
     } catch (error) {
-      throw new Error(`job ${jobName} has failed`)
+      throw new Error(`job ${jobName} has failed: ${formatError(error)}`)
     }
+    await backOffManager.backOff()
+  }
+}
+
+// Waits for a single container in the pod to terminate, rather than for the
+// whole Job to complete. A Job only reports success once *every* container
+// has exited, so waiting on the Job hangs forever when a pod template
+// extension contributes a sidecar that is meant to run for the lifetime of
+// the step. The step's result is defined by the job container alone.
+export async function waitForContainerToTerminate(
+  podName: string,
+  containerName: string
+): Promise<k8s.V1ContainerStateTerminated> {
+  const backOffManager = new BackOffManager()
+  while (true) {
+    let status: k8s.V1PodStatus | undefined
+    try {
+      status = await getPodStatus(podName)
+    } catch (error) {
+      throw new Error(
+        `failed to read status of pod ${podName}: ${formatError(error)}`
+      )
+    }
+
+    const terminated = status?.containerStatuses?.find(
+      c => c.name === containerName
+    )?.state?.terminated
+    if (terminated) {
+      return terminated
+    }
+
+    if (status?.phase === PodPhase.SUCCEEDED) {
+      throw new Error(
+        `pod ${podName} succeeded without reporting a terminated state for container ${containerName}`
+      )
+    }
+    if (status?.phase === PodPhase.FAILED) {
+      throw new Error(
+        `pod ${podName} failed: ${status.reason || 'no reason provided'}`
+      )
+    }
+
     await backOffManager.backOff()
   }
 }
@@ -358,8 +490,10 @@ export async function createDockerSecret(
     )
   }
 
-  const { body } = await k8sApi.createNamespacedSecret(namespace(), secret)
-  return body
+  return await k8sApi.createNamespacedSecret({
+    namespace: namespace(),
+    body: secret
+  })
 }
 
 export async function createSecretForEnvs(envs: {
@@ -383,30 +517,33 @@ export async function createSecretForEnvs(envs: {
     secret.data[key] = Buffer.from(value).toString('base64')
   }
 
-  await k8sApi.createNamespacedSecret(namespace(), secret)
+  await k8sApi.createNamespacedSecret({
+    namespace: namespace(),
+    body: secret
+  })
   return secretName
 }
 
 export async function deleteSecret(secretName: string): Promise<void> {
-  await k8sApi.deleteNamespacedSecret(secretName, namespace())
+  await k8sApi.deleteNamespacedSecret({
+    name: secretName,
+    namespace: namespace()
+  })
 }
 
 export async function pruneSecrets(): Promise<void> {
-  const secretList = await k8sApi.listNamespacedSecret(
-    namespace(),
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    new RunnerInstanceLabel().toString()
-  )
-  if (!secretList.body.items.length) {
+  const secretList = await k8sApi.listNamespacedSecret({
+    namespace: namespace(),
+    labelSelector: new RunnerInstanceLabel().toString()
+  })
+  if (!secretList.items.length) {
     return
   }
 
   await Promise.all(
-    secretList.body.items.map(
-      secret => secret.metadata?.name && deleteSecret(secret.metadata.name)
+    secretList.items.map(
+      async secret =>
+        secret.metadata?.name && deleteSecret(secret.metadata.name)
     )
   )
 }
@@ -434,7 +571,9 @@ export async function waitForPodPhases(
       await backOffManager.backOff()
     }
   } catch (error) {
-    throw new Error(`Pod ${podName} is unhealthy with phase status ${phase}`)
+    throw new Error(
+      `Pod ${podName} is unhealthy with phase status ${phase}: ${formatError(error)}`
+    )
   }
 }
 
@@ -457,7 +596,7 @@ export function getPrepareJobTimeoutSeconds(): number {
   return timeoutSeconds
 }
 
-async function getPodPhase(podName: string): Promise<PodPhase> {
+async function getPodPhase(name: string): Promise<PodPhase> {
   const podPhaseLookup = new Set<string>([
     PodPhase.PENDING,
     PodPhase.RUNNING,
@@ -465,8 +604,10 @@ async function getPodPhase(podName: string): Promise<PodPhase> {
     PodPhase.FAILED,
     PodPhase.UNKNOWN
   ])
-  const { body } = await k8sApi.readNamespacedPod(podName, namespace())
-  const pod = body
+  const pod = await k8sApi.readNamespacedPod({
+    name,
+    namespace: namespace()
+  })
 
   if (!pod.status?.phase || !podPhaseLookup.has(pod.status.phase)) {
     return PodPhase.UNKNOWN
@@ -474,11 +615,13 @@ async function getPodPhase(podName: string): Promise<PodPhase> {
   return pod.status?.phase as PodPhase
 }
 
-async function isJobSucceeded(jobName: string): Promise<boolean> {
-  const { body } = await k8sBatchV1Api.readNamespacedJob(jobName, namespace())
-  const job = body
+async function isJobSucceeded(name: string): Promise<boolean> {
+  const job = await k8sBatchV1Api.readNamespacedJob({
+    name,
+    namespace: namespace()
+  })
   if (job.status?.failed) {
-    throw new Error(`job ${jobName} has failed`)
+    throw new Error(`job ${name} has failed`)
   }
   return !!job.status?.succeeded
 }
@@ -493,52 +636,134 @@ export async function getPodLogs(
     // use write rather than console.log to prevent double line feed
     process.stdout.write(chunk)
   })
-
-  logStream.on('error', err => {
-    process.stderr.write(err.message)
+  // The client's pipe does not forward errors from the HTTP response.
+  logStream.once('pipe', (source: stream.Readable) => {
+    void finished(source, { cleanup: true }).catch((err: Error) => {
+      logStream.destroy(err)
+    })
   })
 
-  const r = await log.log(namespace(), podName, containerName, logStream, {
-    follow: true,
-    pretty: false,
-    timestamps: false
-  })
-  await new Promise(resolve => r.on('close', () => resolve(null)))
+  const completion = finished(logStream, { cleanup: true })
+  let request: AbortController | undefined
+  try {
+    await Promise.all([
+      completion,
+      log
+        .log(namespace(), podName, containerName, logStream, {
+          follow: true,
+          pretty: false,
+          timestamps: false
+        })
+        .then(controller => {
+          request = controller
+          if (logStream.destroyed) {
+            controller.abort()
+          }
+        })
+    ])
+  } finally {
+    logStream.destroy()
+    request?.abort()
+  }
 }
 
 export async function prunePods(): Promise<void> {
-  const podList = await k8sApi.listNamespacedPod(
-    namespace(),
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    new RunnerInstanceLabel().toString()
-  )
-  if (!podList.body.items.length) {
+  const podList = await k8sApi.listNamespacedPod({
+    namespace: namespace(),
+    labelSelector: new RunnerInstanceLabel().toString()
+  })
+  if (!podList.items.length) {
     return
   }
 
   await Promise.all(
-    podList.body.items.map(
-      pod => pod.metadata?.name && deletePod(pod.metadata.name)
-    )
+    podList.items.map(async pod => {
+      if (!pod.metadata?.name) {
+        throw new Error('Cannot delete a pod without metadata.name')
+      }
+      try {
+        await deletePod(pod.metadata.name)
+      } catch (err) {
+        throw new Error(
+          `Failed to delete pod ${pod.metadata.name}: ${formatError(err)}`
+        )
+      }
+    })
+  )
+}
+
+export async function deleteJob(name: string): Promise<void> {
+  const request = { name, namespace: namespace() }
+  try {
+    await k8sBatchV1Api.deleteNamespacedJob({
+      ...request,
+      // Stop the controller first, then delete its pods ourselves with a
+      // nonzero grace period, even if the pod template specified zero.
+      propagationPolicy: 'Orphan'
+    })
+  } catch (err) {
+    if (!(err instanceof k8s.ApiException && err.code === 404)) {
+      throw err
+    }
+  }
+  await waitForDeletion(`job ${name}`, async () =>
+    k8sBatchV1Api.readNamespacedJob(request)
+  )
+  const podList = await k8sApi.listNamespacedPod({
+    namespace: request.namespace,
+    labelSelector: `job-name=${name}`
+  })
+  await Promise.all(
+    podList.items.map(async pod => {
+      if (!pod.metadata?.name) {
+        throw new Error(`Job ${name} has a pod without metadata.name`)
+      }
+      await deletePod(pod.metadata.name)
+    })
+  )
+}
+
+// Jobs are only garbage collected by ttlSecondsAfterFinished once they
+// finish, so a Job whose pod never completes (a long-lived sidecar, or a
+// cancelled workflow) is leaked indefinitely. Delete them explicitly.
+export async function pruneJobs(): Promise<void> {
+  const jobList = await k8sBatchV1Api.listNamespacedJob({
+    namespace: namespace(),
+    labelSelector: new RunnerInstanceLabel().toString()
+  })
+  if (!jobList.items.length) {
+    return
+  }
+
+  await Promise.all(
+    jobList.items.map(async job => {
+      if (!job.metadata?.name) {
+        throw new Error('Cannot delete a job without metadata.name')
+      }
+      try {
+        await deleteJob(job.metadata.name)
+      } catch (err) {
+        throw new Error(
+          `Failed to delete job ${job.metadata.name}: ${formatError(err)}`
+        )
+      }
+    })
   )
 }
 
 export async function getPodStatus(
   name: string
 ): Promise<k8s.V1PodStatus | undefined> {
-  const { body } = await k8sApi.readNamespacedPod(name, namespace())
-  return body.status
+  const pod = await k8sApi.readNamespacedPod({
+    name,
+    namespace: namespace()
+  })
+  return pod.status
 }
 
 export async function isAuthPermissionsOK(): Promise<boolean> {
   const sar = new k8s.V1SelfSubjectAccessReview()
-  const asyncs: Promise<{
-    response: unknown
-    body: k8s.V1SelfSubjectAccessReview
-  }>[] = []
+  const asyncs: Promise<k8s.V1SelfSubjectAccessReview>[] = []
   for (const resource of requiredPermissions) {
     for (const verb of resource.verbs) {
       sar.spec = new k8s.V1SelfSubjectAccessReviewSpec()
@@ -548,11 +773,13 @@ export async function isAuthPermissionsOK(): Promise<boolean> {
       sar.spec.resourceAttributes.group = resource.group
       sar.spec.resourceAttributes.resource = resource.resource
       sar.spec.resourceAttributes.subresource = resource.subresource
-      asyncs.push(k8sAuthorizationV1Api.createSelfSubjectAccessReview(sar))
+      asyncs.push(
+        k8sAuthorizationV1Api.createSelfSubjectAccessReview({ body: sar })
+      )
     }
   }
   const responses = await Promise.all(asyncs)
-  return responses.every(resp => resp.body.status?.allowed)
+  return responses.every(resp => resp.status?.allowed)
 }
 
 export async function isPodContainerAlpine(
@@ -565,46 +792,17 @@ export async function isPodContainerAlpine(
       [
         'sh',
         '-c',
-        `'[ $(cat /etc/*release* | grep -i -e "^ID=*alpine*" -c) != 0 ] || exit 1'`
+        '[ $(cat /etc/*release* | grep -i -e "^ID=*alpine*" -c) != 0 ] || exit 1'
       ],
       podName,
       containerName
     )
-  } catch (err) {
+  } catch (error) {
+    if (!(error instanceof ExecFailureStatusError)) throw error
     isAlpine = false
   }
 
   return isAlpine
-}
-
-async function getCurrentNodeName(): Promise<string> {
-  const resp = await k8sApi.readNamespacedPod(getRunnerPodName(), namespace())
-
-  const nodeName = resp.body.spec?.nodeName
-  if (!nodeName) {
-    throw new Error('Failed to determine node name')
-  }
-  return nodeName
-}
-
-async function getPodAffinity(nodeName: string): Promise<k8s.V1Affinity> {
-  const affinity = new k8s.V1Affinity()
-  affinity.nodeAffinity = new k8s.V1NodeAffinity()
-  affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution =
-    new k8s.V1NodeSelector()
-  affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms =
-    [
-      {
-        matchExpressions: [
-          {
-            key: 'kubernetes.io/hostname',
-            operator: 'In',
-            values: [nodeName]
-          }
-        ]
-      }
-    ]
-  return affinity
 }
 
 export function namespace(): string {
@@ -619,6 +817,50 @@ export function namespace(): string {
     )
   }
   return context.namespace
+}
+
+async function getCurrentNodeName(): Promise<string> {
+  const resp = await k8sApi.readNamespacedPod({
+    name: getRunnerPodName(),
+    namespace: namespace()
+  })
+
+  const nodeName = resp.spec?.nodeName
+  if (!nodeName) {
+    throw new Error('Failed to determine node name')
+  }
+  return nodeName
+}
+
+async function getPodAffinity(
+  nodeName: string,
+  requiredDuringScheduling: boolean
+): Promise<k8s.V1Affinity> {
+  const affinity = new k8s.V1Affinity()
+  affinity.nodeAffinity = new k8s.V1NodeAffinity()
+
+  if (requiredDuringScheduling) {
+    affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution =
+      new k8s.V1NodeSelector()
+    affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms =
+      [
+        {
+          matchFields: [nodeNameRequirement(nodeName)]
+        }
+      ]
+    return affinity
+  }
+
+  affinity.nodeAffinity.preferredDuringSchedulingIgnoredDuringExecution = [
+    {
+      weight: 100,
+      preference: {
+        matchFields: [nodeNameRequirement(nodeName)]
+      }
+    }
+  ]
+
+  return affinity
 }
 
 class BackOffManager {
@@ -689,7 +931,9 @@ export function containerPorts(
   return ports
 }
 
-export async function getPodByName(name): Promise<k8s.V1Pod> {
-  const { body } = await k8sApi.readNamespacedPod(name, namespace())
-  return body
+export async function getPodByName(name: string): Promise<k8s.V1Pod> {
+  return await k8sApi.readNamespacedPod({
+    name,
+    namespace: namespace()
+  })
 }
