@@ -2,7 +2,11 @@ import * as core from '@actions/core'
 
 export interface HeartbeatWebSocket {
   readyState: number
-  ping(): void
+  ping(
+    data?: undefined,
+    mask?: undefined,
+    callback?: (error?: Error) => void
+  ): void
   close(): void
   on(event: string, listener: (...args: any[]) => void): this
   once(event: string, listener: (...args: any[]) => void): this
@@ -72,16 +76,16 @@ export class WebSocketHeartbeat {
           `[Heartbeat] No pong received in ${this.pongDeadlineMs}ms, closing stale connection`
         )
         this.stop()
-        try {
-          ws.close()
-        } catch {
-          // ignore errors closing an already-closing socket
-        }
         reject(
           new Error(
             `WebSocket heartbeat timeout: no pong within ${this.pongDeadlineMs}ms`
           )
         )
+        try {
+          ws.close()
+        } catch {
+          // ignore errors closing an already-closing socket
+        }
       }, this.pongDeadlineMs)
     }
 
@@ -122,7 +126,13 @@ export class WebSocketHeartbeat {
       }
       if (ws.readyState === 1) {
         try {
-          ws.ping()
+          ws.ping(undefined, undefined, error => {
+            if (error && this.active) {
+              this.stop()
+              reject(new Error(`WebSocket ping failed: ${error.message}`))
+            }
+          })
+          if (!this.active) return
           if (!deadlineArmed) {
             deadlineArmed = true
             resetPongTimeout()
@@ -133,6 +143,7 @@ export class WebSocketHeartbeat {
         } catch (err) {
           core.error(`[Heartbeat] Ping failed: ${err}`)
           this.stop()
+          reject(new Error(`WebSocket ping failed: ${err}`))
         }
       } else {
         // CLOSING (2) or CLOSED (3)

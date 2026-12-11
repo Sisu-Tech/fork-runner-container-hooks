@@ -22,7 +22,6 @@ import {
   fixArgs
 } from './utils'
 import { parsePositiveMsEnv, WebSocketHeartbeat } from './heartbeat'
-import type { HeartbeatWebSocket } from './heartbeat'
 
 const kc = new k8s.KubeConfig()
 
@@ -35,6 +34,8 @@ const k8sAuthorizationV1Api = kc.makeApiClient(k8s.AuthorizationV1Api)
 const DEFAULT_WAIT_FOR_POD_TIME_SECONDS = 10 * 60 // 10 min
 
 export const POD_VOLUME_NAME = 'work'
+
+class ExecFailureStatusError extends Error {}
 
 export const requiredPermissions = [
   {
@@ -303,7 +304,20 @@ export async function execPodStep(
 
   return new Promise<number>((resolve, reject) => {
     core.debug('[execPodStep] About to call exec.exec')
-    let ws: HeartbeatWebSocket | null = null
+    let ws: Awaited<ReturnType<k8s.Exec['exec']>> | null = null
+    let settled = false
+    let statusReceived = false
+    const failConnection = (reason: string): void => {
+      if (settled) return
+      settled = true
+      heartbeat.stop()
+      reject(
+        new Error(
+          `Kubernetes exec connection lost before command completion: ${reason}`
+        )
+      )
+      ws?.terminate()
+    }
 
     exec
       .exec(
@@ -316,6 +330,9 @@ export async function execPodStep(
         stdin ?? null,
         false /* tty */,
         async resp => {
+          if (settled) return
+          settled = true
+          statusReceived = true
           core.debug(
             `[execPodStep] execPodStep response: ${JSON.stringify(resp)}`
           )
@@ -356,44 +373,29 @@ export async function execPodStep(
               `[execPodStep] Failure: ${JSON.stringify({ message: resp?.message, details: resp?.details })}`
             )
             await closeWebSocket()
-            reject(new Error(resp?.message || 'execPodStep failed'))
+            reject(
+              new ExecFailureStatusError(resp?.message || 'execPodStep failed')
+            )
           }
         }
       )
       .then(websocket => {
         core.debug('[execPodStep] exec.exec resolved, ws object received')
         ws = websocket
-        if (ws) {
-          heartbeat.start(ws, reject)
-        } else {
-          core.warning('[Heartbeat] WebSocket is null, heartbeat not started')
+        ws.on('error', error => failConnection(error.message))
+        ws.once('close', code => failConnection(`WebSocket closed (${code})`))
+        if (settled) {
+          if (statusReceived && ws.readyState === ws.OPEN) ws.close()
+          else if (!statusReceived) ws.terminate()
+          return
         }
-      })
-      .catch(async e => {
-        heartbeat.stop()
-        core.error(`[execPodStep] exec.exec threw error: ${e}`)
-
-        // Close WebSocket before rejecting with timeout protection
-        const socket = ws
-        if (socket && (socket.readyState === 1 || socket.readyState === 0)) {
-          await new Promise<void>(closeResolve => {
-            const closeTimeout = setTimeout(() => {
-              core.warning(
-                '[execPodStep] WebSocket close timeout in error handler'
-              )
-              closeResolve()
-            }, 5000)
-
-            socket.once('close', () => {
-              clearTimeout(closeTimeout)
-              closeResolve()
-            })
-            socket.close()
-          })
+        if (ws.readyState !== ws.OPEN) {
+          failConnection('WebSocket is no longer open')
+          return
         }
-
-        reject(e)
+        heartbeat.start(ws, error => failConnection(error.message))
       })
+      .catch(error => failConnection(String(error)))
   })
 }
 
@@ -795,7 +797,8 @@ export async function isPodContainerAlpine(
       podName,
       containerName
     )
-  } catch {
+  } catch (error) {
+    if (!(error instanceof ExecFailureStatusError)) throw error
     isAlpine = false
   }
 

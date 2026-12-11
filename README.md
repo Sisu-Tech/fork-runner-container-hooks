@@ -3,9 +3,19 @@ The Runner Container Hooks repo provides a set of packages that implement the co
 
 More information on how to implement your own hooks can be found in the [adr](https://github.com/actions/runner/pull/1891). The `examples` folder provides example inputs for each hook.
 
+## Patched Kubernetes runner image
+
+The Kubernetes hook fails the step if its `exec` connection is lost before a final command status arrives.
+
+To build the image, run the image build workflow with `image: actions-runner-fail-closed` and a versioned `tag`. To update the hook, edit the pinned commit SHA in `.github/files/actions-runner-fail-closed/Dockerfile` in the manifests repository.
+
+When testing changes in this fork, run `npm test --prefix packages/k8s -- exec-disconnect-test.ts` after installing the dependencies and building `hooklib`. The Docker build only compiles and packages the patched hook. Validate the image on a canary scale set before rolling it out.
+
+Remove this patch once the official runner image bundles a fix for [upstream issue #396](https://github.com/actions/runner-container-hooks/issues/396) and the regression tests pass against the bundled hook.
+
 ### Note
 
-Thank you for your interest in this GitHub action, however, right now we are not taking contributions. 
+Thank you for your interest in this GitHub action, however, right now we are not taking contributions.
 
 We continue to focus our resources on strategic areas that help our customers be successful while making developers' lives easier. While GitHub Actions remains a key part of this vision, we are allocating resources towards other areas of Actions and are not taking contributions to this repository at this time. The GitHub public roadmap is the best place to follow along for any updates on features we’re working on and what stage they’re in.
 
