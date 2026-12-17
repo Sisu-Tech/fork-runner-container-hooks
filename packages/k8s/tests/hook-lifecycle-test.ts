@@ -394,18 +394,13 @@ describe('container step lifecycle', () => {
   })
 
   it.each([undefined, ''])(
-    'rejects an absent entrypoint (%p) before creating resources',
+    'uses the image entrypoint when none is specified (%p)',
     async entryPoint => {
-      await expect(runContainerStep({ ...args, entryPoint })).rejects.toThrow(
-        'Container actions must specify an entrypoint'
-      )
+      await expect(runContainerStep({ ...args, entryPoint })).resolves.toBe(0)
 
-      expect(k8s.createSecretForEnvs).not.toHaveBeenCalled()
-      expect(utils.readExtensionFromFile).not.toHaveBeenCalled()
-      expect(k8s.createJob).not.toHaveBeenCalled()
-      expect(k8s.getContainerJobPodName).not.toHaveBeenCalled()
-      expect(k8s.deleteJob).not.toHaveBeenCalled()
-      expect(k8s.deletePod).not.toHaveBeenCalled()
+      const container = jest.mocked(k8s.createJob).mock.calls[0][0]
+      expect(container.command).toBeUndefined()
+      expect(container.args).toEqual(args.entryPointArgs)
     }
   )
 
