@@ -3,6 +3,7 @@ import * as path from 'path'
 import { spawn } from 'child_process'
 import * as k8s from '@kubernetes/client-node'
 import tar from 'tar-fs'
+import * as fs from 'fs'
 import * as stream from 'stream'
 import { finished } from 'stream/promises'
 import { WritableStreamBuffer } from 'stream-buffers'
@@ -27,6 +28,7 @@ import {
 } from './utils'
 import * as shlex from 'shlex'
 import { parsePositiveMsEnv, WebSocketHeartbeat } from './heartbeat'
+import { pausingWriter } from './backpressure'
 import type { HeartbeatWebSocket } from './heartbeat'
 
 const kc = new k8s.KubeConfig()
@@ -615,12 +617,38 @@ export async function execCpToPod(
   }
 }
 
+// tar-fs rejects a validated link whose target has a '..' after another segment, such as a/../b.
+function hasInnerParentSegment(linkname: string): boolean {
+  let seen = false
+  for (const part of linkname.split(/[/\\]/)) {
+    if (part === '..') {
+      if (seen) return true
+    } else if (part !== '' && part !== '.') {
+      seen = true
+    }
+  }
+  return false
+}
+
+function isWithinDirectory(dir: string, file: string): boolean {
+  const relative = path.relative(dir, file)
+  return (
+    !path.isAbsolute(relative) &&
+    relative !== '..' &&
+    !relative.startsWith(`..${path.sep}`)
+  )
+}
+
 export async function execCpFromPod(
   podName: string,
   containerPath: string,
-  parentRunnerPath: string
+  parentRunnerPath: string,
+  workspacePathInArchive?: string
 ): Promise<void> {
   const targetRunnerPath = `${parentRunnerPath}/${path.basename(containerPath)}`
+  const workspace = workspacePathInArchive
+    ? path.resolve(parentRunnerPath, workspacePathInArchive)
+    : undefined
   core.debug(
     `Copying from pod ${podName} ${containerPath} to ${targetRunnerPath}`
   )
@@ -640,7 +668,27 @@ export async function execCpFromPod(
         containerPaths.join('/') || '/',
         dirname
       ]
-      const writerStream = tar.extract(parentRunnerPath)
+      const writerStream = tar.extract(parentRunnerPath, {
+        ignore: (name: string, header: { type: string; linkname: string }) => {
+          if (
+            !workspace ||
+            header.type !== 'symlink' ||
+            name === workspace ||
+            !isWithinDirectory(workspace, name)
+          ) {
+            return false
+          }
+          // A pod-local link must not become a link into the runner filesystem.
+          return (
+            path.isAbsolute(header.linkname) ||
+            hasInnerParentSegment(header.linkname) ||
+            !isWithinDirectory(
+              workspace,
+              path.resolve(path.dirname(name), header.linkname)
+            )
+          )
+        }
+      })
       const errStream = new WritableStreamBuffer()
       let socket: Awaited<ReturnType<k8s.Exec['exec']>> | undefined
       let heartbeat: WebSocketHeartbeat | undefined
@@ -655,7 +703,9 @@ export async function execCpFromPod(
                 podName,
                 JOB_CONTAINER_NAME,
                 command,
-                writerStream,
+                // the workspace can be far larger than the runner container's memory: pause the
+                // socket while tar-fs catches up instead of buffering what it has not written yet
+                pausingWriter(writerStream, () => socket),
                 errStream,
                 null,
                 false,
@@ -703,7 +753,10 @@ export async function execCpFromPod(
           `execCpFromPod failed after ${attempt} attempts: ${formatError(error)}`
         )
       }
+      // Wait before cleanup to give pending writes a chance to finish.
       await sleep(1000)
+      // A failed attempt can leave read-only files (git packs) that the next one cannot overwrite.
+      fs.rmSync(targetRunnerPath, { recursive: true, force: true })
     }
   }
 }
